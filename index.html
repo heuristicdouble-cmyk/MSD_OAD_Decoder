@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>eCall MSD OAD デコーダ</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #eff3f6;
+        color: #172b40;
+        font:
+          16px/1.6 system-ui,
+          sans-serif;
+      }
+      main {
+        max-width: 800px;
+        margin: auto;
+        padding: 36px 20px;
+      }
+      h1 {
+        line-height: 1.2;
+        margin: 0;
+      }
+      h2 {
+        font-size: 1.2rem;
+      }
+      section,
+      form {
+        background: white;
+        border: 1px solid #d4dee7;
+        border-radius: 12px;
+        padding: 20px;
+        margin: 18px 0;
+      }
+      label {
+        display: block;
+        font-weight: 650;
+      }
+      input,
+      button {
+        font: inherit;
+        padding: 8px 12px;
+        border: 1px solid #647e95;
+        border-radius: 6px;
+      }
+      input {
+        width: 100%;
+        font-family: monospace;
+        margin: 5px 0 10px;
+      }
+      button {
+        cursor: pointer;
+        background: white;
+        color: #174d75;
+      }
+      button[type="submit"] {
+        background: #174d75;
+        color: white;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 7px;
+        border-bottom: 1px solid #d4dee7;
+      }
+      small {
+        display: block;
+      }
+      a {
+        color: #174d75;
+      }
+      #error,
+      #notes {
+        color: #943313;
+      }
+    </style>
+    <style>
+      textarea {
+        display: block;
+        width: 100%;
+        min-height: 12em;
+        margin: 5px 0 10px;
+        padding: 10px 12px;
+        border: 1px solid #647e95;
+        border-radius: 6px;
+        font: inherit;
+        font-family: monospace;
+        resize: vertical;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>eCall MSD OAD デコーダ</h1>
+      <form id="form">
+        <label for="oid">MSDログの相対OID</label>
+        <input
+          id="oid"
+          placeholder="8.1"
+          required
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <label for="hex">optionalAdditionalData.data の5バイト（16進）</label>
+        <small
+          >MSD全体から、OIDと長さを除いた data
+          の値を取り出してください。空白区切りと連続した10桁に対応します。</small
+        >
+        <input
+          id="hex"
+          placeholder="08 32 D2 84 80"
+          required
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button type="submit">デコード</button>
+        <button type="button" id="example">公式例を試す</button>
+      </form>
+      <p id="error" role="alert"></p>
+      <section id="results" hidden aria-live="polite">
+        <h2>デコード結果</h2>
+        <table>
+          <tbody id="values"></tbody>
+        </table>
+        <p id="notes" hidden></p>
+        <label for="result-text">デコード結果（コード形式）</label>
+        <textarea id="result-text" readonly spellcheck="false"></textarea>
+        <button type="button" id="copy">テキストをコピー</button>
+        <span id="copy-status" role="status"></span>
+        <p>
+          Δv はトリガー時点から250
+          ms後までの速度ベクトルの差です。衝突前の進行方向や絶対車速を求めるには、別のデータが必要です。
+        </p>
+        <details>
+          <summary>UPERのビット内訳</summary>
+          <table>
+            <thead>
+              <tr>
+                <th>位置（先頭を1）</th>
+                <th>フィールド</th>
+                <th>ビット列</th>
+              </tr>
+            </thead>
+            <tbody id="bits"></tbody>
+          </table>
+        </details>
+      </section>
+    </main>
+    <script>
+      "use strict";
+      function decode(oid, input) {
+        if (oid.trim() !== "8.1")
+          throw new Error("相対OID 8.1 のデータを指定してください。");
+        const hex = input.trim().replace(/^0x/i, "").replace(/\s/g, "");
+        if (!/^[0-9a-f]{10}$/i.test(hex))
+          throw new Error("5バイト分の16進数（10桁）を入力してください。");
+        const bits = Array.from(hex, (digit) =>
+          parseInt(digit, 16).toString(2).padStart(4, "0"),
+        ).join("");
+        const fields = [];
+        let offset = 0;
+        function read(name, width) {
+          const field = bits.slice(offset, offset + width);
+          fields.push([
+            String(offset + 1) + (width === 1 ? "" : "–" + (offset + width)),
+            name,
+            field,
+          ]);
+          offset += width;
+          return parseInt(field, 2);
+        }
+        function rejectExtension(name) {
+          if (read(name, 1))
+            throw new Error(name + " が1です。拡張値には対応していません。");
+        }
+        rejectExtension("INCINFO 拡張ビット");
+        const hasRollover = read("rolloverDetected 存在ビット", 1);
+        rejectExtension("locationOfImpact 拡張ビット");
+        const impact = read("locationOfImpact", 3);
+        const rollover = hasRollover
+          ? Boolean(read("rolloverDetected", 1))
+          : null;
+        rejectExtension("deltaV 拡張ビット");
+        const limit = read("rangeLimit", 8) + 100;
+        const x = read("deltaVX", 9) - 255;
+        const y = read("deltaVY", 9) - 255;
+        if (impact > 6 || limit > 255 || x > 255 || y > 255) {
+          throw new Error("Annex AのASN.1で未定義のコードが含まれています。");
+        }
+        if (read("末尾のパディング", bits.length - offset))
+          throw new Error("末尾パディングが0ではありません。");
+        return { impact, rollover, limit, x, y, fields };
+      }
+
+      const impactLocations = [
+        ["unknown", "不明"],
+        ["none", "トリガーとなる衝突なし"],
+        ["front", "前面"],
+        ["rear", "後面"],
+        ["driverSide", "運転席側"],
+        ["nonDriverSide", "運転席の反対側"],
+        ["other", "その他の箇所"],
+      ];
+      const byId = (id) => document.getElementById(id);
+      function renderRows(id, rows) {
+        const target = byId(id);
+        target.replaceChildren();
+        for (const [label, ...values] of rows) {
+          const row = target.insertRow();
+          const header = document.createElement("th");
+          header.scope = "row";
+          header.textContent = label;
+          row.append(header);
+          for (const value of values) row.insertCell().textContent = value;
+        }
+      }
+      function component(value, limit, positive, negative) {
+        const direction =
+          value === 0 ? "変化なし" : value > 0 ? positive : negative;
+        const saturation =
+          value === limit ? "／上限以上" : value === -limit ? "／下限以下" : "";
+        return (
+          (value > 0 ? "+" : "") + value + "（" + direction + saturation + "）"
+        );
+      }
+      byId("form").addEventListener("input", () => {
+        byId("results").hidden = true;
+        byId("error").textContent = "";
+      });
+      byId("form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        byId("results").hidden = true;
+        byId("error").textContent = "";
+        byId("copy-status").textContent = "";
+        try {
+          const { impact, rollover, limit, x, y, fields } = decode(
+            byId("oid").value,
+            byId("hex").value,
+          );
+          const [locationOfImpact, impactLabel] = impactLocations[impact];
+          renderRows("values", [
+            ["衝突箇所", impactLabel + " (" + locationOfImpact + ")"],
+            [
+              "横転検知",
+              rollover === null ? "未送信" : rollover ? "検知あり" : "検知なし",
+            ],
+            [
+              "ΔvX（前後）",
+              component(x, limit, "前方成分が増加", "後方への変化"),
+            ],
+            [
+              "ΔvY（左右）",
+              component(y, limit, "右方への変化", "左方への変化"),
+            ],
+            ["Δv 検出上限", "±" + limit],
+          ]);
+          renderRows("bits", fields);
+          const notes = [];
+          if (Math.abs(x) > limit || Math.abs(y) > limit)
+            notes.push("Δv成分が申告された検出上限を超えています。");
+          if (limit > 250 || Math.abs(x) > 250 || Math.abs(y) > 250)
+            notes.push(
+              "Annex Aの符号化範囲内ですが、本文 Table 2 の値域を超えています。",
+            );
+          byId("notes").textContent = notes.join(" ");
+          byId("notes").hidden = notes.length === 0;
+          byId("result-text").value = [
+            "INCINFO({",
+            '  locationOfImpact: "' + locationOfImpact + '",',
+            "  rolloverDetected: " + rollover + ",",
+            "  deltaV: {",
+            "    rangeLimit: " + limit + ",",
+            "    deltaVX: " + x + ",",
+            "    deltaVY: " + y,
+            "  }",
+            "})",
+          ].join("\n");
+          byId("results").hidden = false;
+        } catch (error) {
+          byId("error").textContent = error.message;
+        }
+      });
+      byId("copy").addEventListener("click", async () => {
+        const output = byId("result-text");
+        const status = byId("copy-status");
+        try {
+          await navigator.clipboard.writeText(output.value);
+          status.textContent = "コピーしました";
+        } catch {
+          output.focus();
+          output.select();
+          status.textContent = "テキストを選択しました。Ctrl+Cでコピーできます";
+        }
+      });
+      byId("example").addEventListener("click", () => {
+        byId("oid").value = "8.1";
+        byId("hex").value = "08 32 D2 84 80";
+        byId("form").requestSubmit();
+      });
+    </script>
+  </body>
+</html>
